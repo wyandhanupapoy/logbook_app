@@ -1,63 +1,65 @@
 // lib/features/logbook/log_view.dart
 //
-// LANGKAH 3, 4, 5 + HOMEWORK (Search & Dismissible)
+// LANGKAH 4: Implementasi UI Reactive + RBAC + Markdown + Connectivity
 // -----------------------------------------------------------------------------
-// LogView adalah "Modul Rendah" (low-level module). Sesuai Dependency
-// Inversion, ia HANYA bergantung pada abstraksi LogController & LogModel,
-// tidak pernah menyentuh SharedPreferences atau JSON secara langsung.
-//
-// Reaktivitas (Langkah 3):
-//   ValueListenableBuilder mendengarkan _controller.logsNotifier. Setiap
-//   addLog/updateLog/removeLog dipanggil, builder ini otomatis rebuild
-//   tanpa kita perlu menulis setState() secara manual di sini.
-//
-// CRUD Interactions (Langkah 4 & 5):
-//   _showAddLogDialog() dan _showEditLogDialog() menangani input pengguna.
-//
-// Homework (Search real-time & Dismissible swipe-to-delete):
-//   Ditambahkan langsung di sini, bukan dipisah, supaya satu file ini
-//   representatif dengan keseluruhan rubrik penilaian modul (termasuk 30%
-//   Homework Cosmetic & UX Enhancement).
+// Penyesuaian dari Modul 3:
+//   1. LogView sekarang butuh tiga data identitas (userId, role, teamId)
+//      dari hasil login -- dikirim lewat constructor, bukan hardcode.
+//   2. Tombol edit/delete di setiap item HANYA muncul kalau
+//      AccessControlService.canPerform() mengizinkan (RBAC UI-level).
+//      Catatan: ini HANYA "menyembunyikan tombol", bukan satu-satunya
+//      pertahanan -- LogController tetap melakukan pengecekan ulang
+//      sebelum benar-benar mengubah data (defense in depth).
+//   3. Deskripsi log ditampilkan sebagai Markdown (flutter_markdown),
+//      dan ada toggle Public/Private sesuai Task 5.
+//   4. Indikator titik hijau/merah di AppBar menunjukkan status koneksi
+//      ke MongoDB Atlas (Online/Offline), sesuai HINTS.
 
 import 'package:flutter/material.dart';
+import 'package:flutter_markdown/flutter_markdown.dart';
 import 'log_controller.dart';
 import 'models/log_model.dart';
 import 'widgets/log_item_widget.dart';
+import '../../services/access_control_service.dart';
 
 class LogView extends StatefulWidget {
-  const LogView({super.key});
+  final String userId;
+  final String userRole;
+  final String teamId;
+
+  const LogView({
+    super.key,
+    required this.userId,
+    required this.userRole,
+    required this.teamId,
+  });
 
   @override
   State<LogView> createState() => _LogViewState();
 }
 
 class _LogViewState extends State<LogView> {
-  final LogController _controller = LogController();
+  late final LogController _controller;
 
-  // Controller untuk dialog input judul & deskripsi.
   final TextEditingController _titleController = TextEditingController();
   final TextEditingController _contentController = TextEditingController();
-
-  // Controller untuk search bar (Homework: real-time filtering).
   final TextEditingController _searchController = TextEditingController();
 
-  // List cadangan hasil pencarian (HINTS: Implementasi Fitur Search).
-  // Disimpan sebagai ValueNotifier juga supaya UI search ikut reaktif.
   final ValueNotifier<List<LogModel>> _filteredLogs = ValueNotifier([]);
 
   @override
   void initState() {
     super.initState();
-    // Saat data dari disk berhasil dimuat / berubah, sinkronkan juga
-    // ke _filteredLogs agar tampilan awal (tanpa filter) menampilkan semua.
+    _controller = LogController(
+      currentUserId: widget.userId,
+      currentUserRole: widget.userRole,
+      currentTeamId: widget.teamId,
+    );
     _controller.logsNotifier.addListener(_syncFilterWithSource);
-    // Inisialisasi pertama kali (loadFromDisk di controller bersifat async,
-    // jadi listener di atas akan menangani saat data benar-benar sampai).
     _filteredLogs.value = _controller.logsNotifier.value;
   }
 
   void _syncFilterWithSource() {
-    // Kalau search sedang kosong, ikuti sumber data utama.
     if (_searchController.text.isEmpty) {
       _filteredLogs.value = _controller.logsNotifier.value;
     } else {
@@ -65,7 +67,6 @@ class _LogViewState extends State<LogView> {
     }
   }
 
-  /// Real-time filtering berdasarkan judul (case-insensitive).
   void _searchLog(String query) {
     if (query.isEmpty) {
       _filteredLogs.value = _controller.logsNotifier.value;
@@ -78,7 +79,6 @@ class _LogViewState extends State<LogView> {
 
   @override
   void dispose() {
-    // Mencegah Memory Leak (lihat Troubleshooting Lab di modul).
     _controller.logsNotifier.removeListener(_syncFilterWithSource);
     _titleController.dispose();
     _contentController.dispose();
@@ -86,14 +86,13 @@ class _LogViewState extends State<LogView> {
     super.dispose();
   }
 
-  /// LANGKAH 4: Dialog untuk menambah catatan baru.
   void _showAddLogDialog() {
     showDialog(
       context: context,
       builder: (context) => AlertDialog(
         title: const Text("Tambah Catatan Baru"),
         content: Column(
-          mainAxisSize: MainAxisSize.min, // Agar dialog tidak memenuhi layar
+          mainAxisSize: MainAxisSize.min,
           children: [
             TextField(
               controller: _titleController,
@@ -101,19 +100,20 @@ class _LogViewState extends State<LogView> {
             ),
             TextField(
               controller: _contentController,
-              decoration: const InputDecoration(hintText: "Isi Deskripsi"),
+              maxLines: 4,
+              decoration: const InputDecoration(
+                hintText: "Isi Deskripsi (mendukung Markdown, mis. **tebal**)",
+              ),
             ),
           ],
         ),
         actions: [
           TextButton(
-            onPressed: () => Navigator.pop(context), // Tutup tanpa simpan
+            onPressed: () => Navigator.pop(context),
             child: const Text("Batal"),
           ),
           ElevatedButton(
-            onPressed: () {
-              // Troubleshooting Lab: "Input Kosong" -> jangan simpan
-              // kalau judul masih kosong, tampilkan peringatan.
+            onPressed: () async {
               if (_titleController.text.trim().isEmpty) {
                 ScaffoldMessenger.of(context).showSnackBar(
                   const SnackBar(content: Text("Judul catatan tidak boleh kosong")),
@@ -121,17 +121,23 @@ class _LogViewState extends State<LogView> {
                 return;
               }
 
-              _controller.addLog(
+              final success = await _controller.addLog(
                 _titleController.text,
                 _contentController.text,
               );
 
-              // Trigger UI Refresh untuk search list juga.
-              _syncFilterWithSource();
+              if (!success && context.mounted) {
+                ScaffoldMessenger.of(context).showSnackBar(
+                  const SnackBar(
+                    content: Text("Akses ditolak: role kamu tidak boleh menambah catatan"),
+                  ),
+                );
+              }
 
+              _syncFilterWithSource();
               _titleController.clear();
               _contentController.clear();
-              Navigator.pop(context);
+              if (context.mounted) Navigator.pop(context);
             },
             child: const Text("Simpan"),
           ),
@@ -140,7 +146,6 @@ class _LogViewState extends State<LogView> {
     );
   }
 
-  /// LANGKAH 4 & 5: Dialog untuk mengedit catatan yang sudah ada (pre-filled).
   void _showEditLogDialog(int index, LogModel log) {
     _titleController.text = log.title;
     _contentController.text = log.description;
@@ -152,7 +157,7 @@ class _LogViewState extends State<LogView> {
           mainAxisSize: MainAxisSize.min,
           children: [
             TextField(controller: _titleController),
-            TextField(controller: _contentController),
+            TextField(controller: _contentController, maxLines: 4),
           ],
         ),
         actions: [
@@ -161,7 +166,7 @@ class _LogViewState extends State<LogView> {
             child: const Text("Batal"),
           ),
           ElevatedButton(
-            onPressed: () {
+            onPressed: () async {
               if (_titleController.text.trim().isEmpty) {
                 ScaffoldMessenger.of(context).showSnackBar(
                   const SnackBar(content: Text("Judul catatan tidak boleh kosong")),
@@ -169,16 +174,86 @@ class _LogViewState extends State<LogView> {
                 return;
               }
 
-              _controller.updateLog(index, _titleController.text, _contentController.text);
-              _syncFilterWithSource();
+              final success = await _controller.updateLog(
+                  index, _titleController.text, _contentController.text);
 
+              if (!success && context.mounted) {
+                ScaffoldMessenger.of(context).showSnackBar(
+                  const SnackBar(
+                    content: Text("Akses ditolak: hanya pemilik catatan yang bisa mengedit"),
+                  ),
+                );
+              }
+
+              _syncFilterWithSource();
               _titleController.clear();
               _contentController.clear();
-              Navigator.pop(context);
+              if (context.mounted) Navigator.pop(context);
             },
             child: const Text("Update"),
           ),
         ],
+      ),
+    );
+  }
+
+  /// Menampilkan isi lengkap log dalam bentuk Markdown yang sudah dirender,
+  /// plus tombol toggle Public/Private (Task 5).
+  void _showLogDetail(int index, LogModel log) {
+    final bool isOwner = log.authorId == widget.userId;
+    showModalBottomSheet(
+      context: context,
+      isScrollControlled: true,
+      builder: (context) => DraggableScrollableSheet(
+        initialChildSize: 0.6,
+        minChildSize: 0.3,
+        maxChildSize: 0.9,
+        expand: false,
+        builder: (context, scrollController) => Padding(
+          padding: const EdgeInsets.all(16.0),
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              Row(
+                children: [
+                  Expanded(
+                    child: Text(log.title,
+                        style: const TextStyle(
+                            fontSize: 20, fontWeight: FontWeight.bold)),
+                  ),
+                  Chip(
+                    label: Text(log.isPublic ? "Public" : "Private"),
+                    backgroundColor:
+                        log.isPublic ? Colors.green[100] : Colors.grey[300],
+                  ),
+                ],
+              ),
+              const Divider(),
+              Expanded(
+                child: Markdown(
+                  controller: scrollController,
+                  data: log.description.isEmpty
+                      ? "_Tidak ada deskripsi._"
+                      : log.description,
+                ),
+              ),
+              if (isOwner)
+                Align(
+                  alignment: Alignment.centerRight,
+                  child: TextButton.icon(
+                    icon: Icon(log.isPublic ? Icons.lock : Icons.public),
+                    label: Text(log.isPublic
+                        ? "Jadikan Private"
+                        : "Bagikan ke Tim (Public)"),
+                    onPressed: () async {
+                      await _controller.togglePublic(index);
+                      if (context.mounted) Navigator.pop(context);
+                    },
+                  ),
+                ),
+            ],
+          ),
+        ),
       ),
     );
   }
@@ -189,10 +264,34 @@ class _LogViewState extends State<LogView> {
       appBar: AppBar(
         title: const Text("Logbook Digital"),
         centerTitle: true,
+        actions: [
+          // HINTS: Connectivity Indicator (titik hijau/merah).
+          ValueListenableBuilder<bool>(
+            valueListenable: _controller.isOnlineNotifier,
+            builder: (context, isOnline, child) {
+              return Padding(
+                padding: const EdgeInsets.only(right: 16.0),
+                child: Row(
+                  children: [
+                    Icon(
+                      Icons.circle,
+                      size: 12,
+                      color: isOnline ? Colors.greenAccent : Colors.redAccent,
+                    ),
+                    const SizedBox(width: 6),
+                    Text(
+                      isOnline ? "Online" : "Offline",
+                      style: const TextStyle(fontSize: 12),
+                    ),
+                  ],
+                ),
+              );
+            },
+          ),
+        ],
       ),
       body: Column(
         children: [
-          // Homework: Search Feature (real-time filter berdasarkan judul).
           Padding(
             padding: const EdgeInsets.all(12.0),
             child: TextField(
@@ -205,16 +304,10 @@ class _LogViewState extends State<LogView> {
               ),
             ),
           ),
-
-          // LANGKAH 3: Reactive & Dynamic UI dengan ValueListenableBuilder.
-          // Troubleshooting Lab: ListView.builder WAJIB dibungkus Expanded
-          // kalau berada di dalam Column, jika tidak akan error
-          // "RenderBox was not laid out".
           Expanded(
             child: ValueListenableBuilder<List<LogModel>>(
               valueListenable: _filteredLogs,
               builder: (context, currentLogs, child) {
-                // Homework: Empty State (bukan layar putih kosong).
                 if (currentLogs.isEmpty) {
                   return Center(
                     child: Column(
@@ -238,45 +331,69 @@ class _LogViewState extends State<LogView> {
                   itemCount: currentLogs.length,
                   itemBuilder: (context, index) {
                     final log = currentLogs[index];
+                    final bool isOwner = log.authorId == widget.userId;
 
-                    // HINTS: Implementasi Dismissible (Swipe to Delete).
+                    // RBAC UI-level: tombol edit/delete hanya tampil kalau
+                    // canPerform() mengizinkan. Kalau ditolak, callback
+                    // diberi null sehingga LogItemWidget tahu untuk
+                    // menyembunyikan ikonnya (lihat log_item_widget.dart).
+                    final canEdit = AccessControlService.canPerform(
+                        widget.userRole, AccessControlService.actionUpdate,
+                        isOwner: isOwner);
+                    final canDelete = AccessControlService.canPerform(
+                        widget.userRole, AccessControlService.actionDelete,
+                        isOwner: isOwner);
+
                     return Dismissible(
-                      key: Key(log.date), // identitas unik (timestamp)
-                      direction: DismissDirection.endToStart,
+                      key: Key(log.id ?? log.date),
+                      direction: canDelete
+                          ? DismissDirection.endToStart
+                          : DismissDirection.none,
                       background: Container(
                         color: Colors.red,
                         alignment: Alignment.centerRight,
                         padding: const EdgeInsets.only(right: 20),
                         child: const Icon(Icons.delete, color: Colors.white),
                       ),
-                      onDismissed: (direction) {
-                        // Cari index asli di logsNotifier (bukan index hasil
-                        // filter) supaya yang terhapus benar saat search aktif.
+                      onDismissed: (direction) async {
                         final originalIndex =
                             _controller.logsNotifier.value.indexOf(log);
                         if (originalIndex != -1) {
-                          _controller.removeLog(originalIndex);
+                          await _controller.removeLog(originalIndex);
                           _syncFilterWithSource();
                         }
-                        ScaffoldMessenger.of(context).showSnackBar(
-                          const SnackBar(content: Text("Catatan dihapus")),
-                        );
+                        if (context.mounted) {
+                          ScaffoldMessenger.of(context).showSnackBar(
+                            const SnackBar(content: Text("Catatan dihapus")),
+                          );
+                        }
                       },
-                      child: LogItemWidget(
-                        log: log,
-                        onEdit: () {
+                      child: GestureDetector(
+                        onTap: () {
                           final originalIndex =
                               _controller.logsNotifier.value.indexOf(log);
-                          _showEditLogDialog(originalIndex, log);
+                          _showLogDetail(originalIndex, log);
                         },
-                        onDelete: () {
-                          final originalIndex =
-                              _controller.logsNotifier.value.indexOf(log);
-                          if (originalIndex != -1) {
-                            _controller.removeLog(originalIndex);
-                            _syncFilterWithSource();
-                          }
-                        },
+                        child: LogItemWidget(
+                          log: log,
+                          onEdit: canEdit
+                              ? () {
+                                  final originalIndex =
+                                      _controller.logsNotifier.value.indexOf(log);
+                                  _showEditLogDialog(originalIndex, log);
+                                }
+                              : null,
+                          onDelete: canDelete
+                              ? () async {
+                                  final originalIndex =
+                                      _controller.logsNotifier.value.indexOf(log);
+                                  if (originalIndex != -1) {
+                                    await _controller.removeLog(originalIndex);
+                                    _syncFilterWithSource();
+                                  }
+                                }
+                              : null,
+                        ),
                       ),
                     );
                   },
@@ -287,8 +404,15 @@ class _LogViewState extends State<LogView> {
         ],
       ),
       floatingActionButton: FloatingActionButton(
-        onPressed: _showAddLogDialog,
+        onPressed: AccessControlService.canPerform(
+                widget.userRole, AccessControlService.actionCreate)
+            ? _showAddLogDialog
+            : null,
         tooltip: "Tambah Catatan",
+        backgroundColor: AccessControlService.canPerform(
+                widget.userRole, AccessControlService.actionCreate)
+            ? null
+            : Colors.grey,
         child: const Icon(Icons.add),
       ),
     );
